@@ -1,6 +1,6 @@
 'use strict'
 const { Interface, getAddress, isAddress, id, zeroPadValue, decodeBytes32String, Transaction, keccak256 } = require('ethers')
-const { fromHex, hexQuantity, unsigned, parseAmount } = require('../account-common/amounts.cjs')
+const { fromHex, hexQuantity, unsigned, parseAmount, formatAmount } = require('../account-common/amounts.cjs')
 const { keyFor } = require('../account-common/keys.cjs')
 const ERC20 = new Interface(['function balanceOf(address) view returns (uint256)', 'function decimals() view returns (uint8)',
   'function name() view returns (string)', 'function symbol() view returns (string)', 'function transfer(address,uint256) returns (bool)'])
@@ -102,19 +102,52 @@ function evmAdapter(network, config, transport) {
     if (parsed.from !== key.address || parsed.chainId !== BigInt(config.chainId)) throw Error('Signed transaction identity mismatch')
     return { serialized, txid: keccak256(serialized) }
   }
-  async function receipt(txid) {
-    const data = await rpc('eth_getTransactionReceipt', [txid])
-    if (!data) return 'unknown'
-    if (data.transactionHash?.toLowerCase() !== txid.toLowerCase() || !data.blockHash) throw Error('Invalid transaction receipt')
+  async function receiptInfo(txid, block, data) {
+    data ??= await rpc('eth_getTransactionReceipt', [txid])
+    if (!data) return { status: 'unknown' }
+    if (data.transactionHash?.toLowerCase() !== txid.toLowerCase() || !/^0x[0-9a-f]{64}$/i.test(data.blockHash)) throw Error('Invalid transaction receipt')
+    if (!block) block = await rpc('eth_getBlockByNumber', [data.blockNumber, false])
+    if (block?.hash !== data.blockHash || block.number !== data.blockNumber) return { status: 'unknown' }
     const status = fromHex(data.status)
     if (status !== 0n && status !== 1n) throw Error('Invalid transaction status')
-    const finalized = await rpc('eth_getBlockByNumber', ['finalized', false])
-    if (fromHex(data.blockNumber) > fromHex(finalized?.number)) return 'submitted'
-    const canonical = await rpc('eth_getBlockByNumber', [data.blockNumber, false])
-    if (canonical?.hash !== data.blockHash) return 'unknown'
-    return status === 1n ? 'confirmed' : 'failed'
+    const height = Number(fromHex(block.number)), at = Number(fromHex(block.timestamp)) * 1000
+    if (!Number.isSafeInteger(height) || !Number.isSafeInteger(at) || at <= 0 || at > 8640000000000000) throw Error('Invalid EVM block coordinates')
+    const actualFee = data.gasUsed && data.effectiveGasPrice
+      ? formatAmount(fromHex(data.gasUsed) * fromHex(data.effectiveGasPrice), config.decimals) : undefined
+    return { status: status === 1n ? 'confirmed' : 'failed', blockHeight: height, at, actualFee }
   }
-  return { normalize, validate: isAddress, head, token, discover, prepare, sign, receipt,
+  async function receipt(txid) {
+    const result = await receiptInfo(txid)
+    if (result.blockHeight === undefined) return result
+    const finalized = await rpc('eth_getBlockByNumber', ['finalized', false])
+    return BigInt(result.blockHeight) <= fromHex(finalized?.number) ? result : { ...result, status: 'submitted' }
+  }
+  async function recentNativeTransfers(owner, block, known = new Set()) {
+    // Standard EVM RPC has no address history. Check a bounded recent window
+    // and only include direct native transfers carrying a canonical receipt.
+    const finalized = Number(fromHex((await rpc('eth_getBlockByNumber', ['finalized', false]))?.number))
+    if (!Number.isSafeInteger(finalized) || finalized > block.height) return []
+    const found = []
+    for (let height = Math.max(1, finalized - 7); height <= finalized; height++) {
+      try {
+        const full = await rpc('eth_getBlockByNumber', [hexQuantity(height), true])
+        if (fromHex(full?.number) !== BigInt(height) || !Array.isArray(full.transactions)) continue
+        const candidates = full.transactions.filter(tx => tx?.to && tx?.from
+          && (owner.toLowerCase() === tx.from.toLowerCase() || owner.toLowerCase() === tx.to.toLowerCase())
+          && tx.input === '0x' && /^0x[0-9a-f]{64}$/i.test(tx.hash) && !known.has(tx.hash.toLowerCase()) && fromHex(tx.value) > 0n)
+        const rows = await Promise.allSettled(candidates.slice(0, 12).map(async tx => {
+          const result = await receiptInfo(tx.hash, full)
+          const from = normalize(tx.from), to = normalize(tx.to)
+          const type = owner === from ? 'outgoing' : 'incoming'
+          if (result.status === 'unknown' || (type === 'incoming' && result.status !== 'confirmed')) return null
+          return { ...result, txid: tx.hash.toLowerCase(), type, from, to, amount: formatAmount(fromHex(tx.value), config.decimals) }
+        }))
+        for (const row of rows) if (row.status === 'fulfilled' && row.value) found.push(row.value)
+      } catch { /* An unavailable block does not remove previously observed history. */ }
+    }
+    return found
+  }
+  return { normalize, validate: isAddress, head, token, discover, prepare, sign, receipt, recentNativeTransfers,
     balance: async (owner, block) => fromHex(await rpc('eth_getBalance', [owner, block.tag])).toString() }
 }
 module.exports = { evmAdapter, ERC20 }
